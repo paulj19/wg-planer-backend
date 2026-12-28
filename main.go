@@ -20,6 +20,9 @@ import (
 
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
+
+	"github.com/paulj19/wg-planer-backend/config"
+	"github.com/paulj19/wg-planer-backend/db/gen"
 )
 
 type Floor struct {
@@ -106,6 +109,16 @@ func main() {
 	initMongo(ctx)
 	defer disconnectMongo(ctx)
 	services := services{taskService: TaskUpdateRequest{}}
+
+	cfg := config.DefaultLocalDBConfig()
+	dbConn, err := config.OpenDB(ctx, cfg)
+	if err != nil {
+		log.Fatalf("failed to connect to db: %v", err)
+	}
+	defer dbConn.Close()
+
+	_ = gen.New(dbConn)
+
 	pubKey, err := initAuthServerPubKey()
 	if err != nil {
 		log.Fatal("Error initing public key", err)
@@ -134,6 +147,7 @@ func main() {
 
 func authHandler(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
 		if strings.HasPrefix(r.URL.Path, "/floor/") || strings.HasPrefix(r.URL.Path, "/submit-code") || strings.HasPrefix(r.URL.Path, "/add-newResident") {
 			h.ServeHTTP(w, r)
 			return
