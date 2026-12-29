@@ -1,15 +1,31 @@
+package chat
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/paulj19/wg-planer-backend/db/gen"
+)
+
 type ChatService struct {
 	db      *sql.DB
-	queries *db.Queries
-	// optional: notifier (Interface für WebSocket / Expo Push)
+	queries *gen.Queries
 }
+
 var (
-	ErrUnauthorized     = errors.New("unauthorized sender")
-	ErrEmptyContent     = errors.New("message content cannot be empty")
-	ErrInvalidClientID  = errors.New("invalid client_message_id")
-	ErrGroupLazyCreate  = errors.New("group chats cannot be lazily created via /send-message")
-	ErrInvalidChatType  = errors.New("invalid chat_type")
-	ErrInvalidReceiver  = errors.New("invalid receiver_id")
+	ErrUnauthorized      = errors.New("unauthorized sender")
+	ErrEmptyContent      = errors.New("message content cannot be empty")
+	ErrInvalidClientID   = errors.New("invalid client_message_id")
+	ErrGroupLazyCreate   = errors.New("group chats cannot be lazily created via /send-message")
+	ErrInvalidChatType   = errors.New("invalid chat_type")
+	ErrInvalidReceiver   = errors.New("invalid receiver_id")
 	ErrForbidden         = errors.New("access denied or sender inactive")
 	ErrRecipientInactive = errors.New("recipient is no longer active")
 	ErrRecipientNotFound = errors.New("recipient not found")
@@ -28,7 +44,6 @@ type SendMessageResult struct {
 
 type SendMessageParams struct {
 	SenderID        uint64
-	SenderName      string
 	ChatID          *uint64
 	ClientMessageID string
 	Content         string
@@ -49,8 +64,10 @@ type receiverInfo struct {
 }
 
 type insertedMessage struct {
-	Message db.Message
-	IsNew   bool
+	ID              uint64
+	ClientMessageID string
+	CreatedAt       time.Time
+	IsNew           bool
 }
 
 func (c *ChatService) SendMessage(ctx context.Context, params SendMessageParams) (SendMessageResult, error) {
@@ -81,10 +98,10 @@ func (c *ChatService) SendMessage(ctx context.Context, params SendMessageParams)
 		if err := qtx.TouchChatAndUnhide(ctx, chat.ChatID); err != nil {
 			return SendMessageResult{}, fmt.Errorf("touch chat and unhide: %w", err)
 		}
-		if err := qtx.UpdateLastReadMessageID(ctx, db.UpdateLastReadMessageIDParams{
+		if err := qtx.UpdateLastReadMessageID(ctx, gen.UpdateLastReadMessageIDParams{
 			ChatID:            chat.ChatID,
 			UserID:            params.SenderID,
-			LastReadMessageID: sql.NullInt64{Int64: int64(inserted.Message.ID), Valid: true},
+			LastReadMessageID: sql.NullInt64{Int64: int64(inserted.ID), Valid: true},
 		}); err != nil {
 			return SendMessageResult{}, fmt.Errorf("update last read message id: %w", err)
 		}
@@ -96,26 +113,24 @@ func (c *ChatService) SendMessage(ctx context.Context, params SendMessageParams)
 
 	return SendMessageResult{
 		ChatID:          chat.ChatID,
-		MessageID:       inserted.Message.ID,
-		ClientMessageID: inserted.Message.ClientMessageID,
+		MessageID:       inserted.ID,
+		ClientMessageID: inserted.ClientMessageID,
 		ChatType:        chat.ChatType,
 		DisplayName:     chat.DisplayName,
 		RoleLabel:       chat.RoleLabel,
-		CreatedAt:       inserted.Message.CreatedAt,
+		CreatedAt:       inserted.CreatedAt,
 	}, nil
 }
 
 func resolveOrCreateChat(
 	ctx context.Context,
-	qtx *db.Queries,
+	qtx *gen.Queries,
 	params SendMessageParams,
 ) (chatMeta, error) {
-	// Fall A: Bestehender Chat (chat_id wurde mitgeschickt)
 	if params.ChatID != nil {
 		return validateAndLoadExistingChat(ctx, qtx, *params.ChatID, params.SenderID)
 	}
 
-	// Fall B: chat_id == nil -> Zuerst prüfen, ob zwischen beiden Nutzern bereits ein 1:1-Chat existiert
 	receiverID := *params.ReceiverID
 	minID, maxID := params.SenderID, receiverID
 	if minID > maxID {
@@ -123,32 +138,30 @@ func resolveOrCreateChat(
 	}
 	pairKey := fmt.Sprintf("%d_%d", minID, maxID)
 
-	existingChatID, err := qtx.FindDirectChatByPairKey(ctx, db.FindDirectChatByPairKeyParams{
+	existingChatID, err := qtx.FindDirectChatByPairKey(ctx, gen.FindDirectChatByPairKeyParams{
 		DirectPairKey: sql.NullString{String: pairKey, Valid: true},
 		UserID:        params.SenderID,
 	})
 	if err == nil {
-		// Chat existiert schon -> genauso validieren & laden wie in Fall A
 		return validateAndLoadExistingChat(ctx, qtx, existingChatID, params.SenderID)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return chatMeta{}, fmt.Errorf("find direct chat by pair key: %w", err)
 	}
 
-	// Fall C: Wirklich neuer 1:1-Chat -> Empfänger-Daten laden & validieren
 	receiver, err := validateNewDirectReceiver(ctx, qtx, params)
 	if err != nil {
 		return chatMeta{}, err
 	}
 
-	// Absender-Daten für die Gegenzeile des Empfängers bestimmen
-	receiverChatType := db.ChatsChatTypeDIRECT
-	senderDisplayName := params.SenderName
+	// Absender-Daten erst hier (bei neuem Chat) aus der DB bestimmen
+	receiverChatType := gen.ChatsChatTypeDIRECT
+	var senderDisplayName string
 	var receiverRoleLabel sql.NullString
 
 	senderAdmin, err := qtx.GetActiveAdminByUserID(ctx, params.SenderID)
 	if err == nil {
-		receiverChatType = db.ChatsChatTypeDIRECTADMIN
+		receiverChatType = gen.ChatsChatTypeDIRECTADMIN
 		senderDisplayName = senderAdmin.DisplayName
 		if firstRole, ok := firstRoleFromJSON(senderAdmin.Roles); ok {
 			receiverRoleLabel = sql.NullString{String: firstRole, Valid: true}
@@ -157,7 +170,6 @@ func resolveOrCreateChat(
 		return chatMeta{}, fmt.Errorf("check sender admin status: %w", err)
 	}
 
-	// Neue chat_id aus chat_sequences erzeugen
 	seqRes, err := qtx.CreateChatSequence(ctx)
 	if err != nil {
 		return chatMeta{}, fmt.Errorf("create chat sequence: %w", err)
@@ -172,11 +184,10 @@ func resolveOrCreateChat(
 		senderRoleLabel = sql.NullString{String: *params.RoleLabel, Valid: true}
 	}
 
-	// 1. Zeile für den Absender anlegen (sieht den Namen des Empfängers)
-	if err := qtx.InsertChatParticipant(ctx, db.InsertChatParticipantParams{
+	if err := qtx.InsertChatParticipant(ctx, gen.InsertChatParticipantParams{
 		ChatID:        uint64(newChatID),
 		UserID:        params.SenderID,
-		ChatType:      db.ChatsChatType(params.ChatType),
+		ChatType:      gen.ChatsChatType(params.ChatType),
 		GroupID:       sql.NullString{Valid: false},
 		DirectPairKey: sql.NullString{String: pairKey, Valid: true},
 		DisplayName:   receiver.DisplayName,
@@ -186,8 +197,7 @@ func resolveOrCreateChat(
 		return chatMeta{}, fmt.Errorf("insert sender chat participant: %w", err)
 	}
 
-	// 2. Gegenzeile für den Empfänger anlegen (sieht den Namen des Absenders)
-	if err := qtx.InsertChatParticipant(ctx, db.InsertChatParticipantParams{
+	if err := qtx.InsertChatParticipant(ctx, gen.InsertChatParticipantParams{
 		ChatID:        uint64(newChatID),
 		UserID:        receiverID,
 		ChatType:      receiverChatType,
@@ -208,13 +218,12 @@ func resolveOrCreateChat(
 	}, nil
 }
 
-// Prüft Teilnehmer-Berechtigung und Partner-Status bei einem bestehenden Chat.
 func validateAndLoadExistingChat(
 	ctx context.Context,
-	qtx *db.Queries,
+	qtx *gen.Queries,
 	chatID, senderID uint64,
 ) (chatMeta, error) {
-	participant, err := qtx.GetChatParticipant(ctx, db.GetChatParticipantParams{
+	participant, err := qtx.GetChatParticipant(ctx, gen.GetChatParticipantParams{
 		ChatID: chatID,
 		UserID: senderID,
 	})
@@ -228,8 +237,8 @@ func validateAndLoadExistingChat(
 		return chatMeta{}, ErrForbidden
 	}
 
-	if participant.ChatType == db.ChatsChatTypeDIRECT || participant.ChatType == db.ChatsChatTypeDIRECTADMIN {
-		partnerActive, err := qtx.IsDirectPartnerActive(ctx, db.IsDirectPartnerActiveParams{
+	if participant.ChatType == gen.ChatsChatTypeDIRECT || participant.ChatType == gen.ChatsChatTypeDIRECTADMIN {
+		partnerActive, err := qtx.IsDirectPartnerActive(ctx, gen.IsDirectPartnerActiveParams{
 			ChatID: chatID,
 			UserID: senderID,
 		})
@@ -255,10 +264,9 @@ func validateAndLoadExistingChat(
 	}, nil
 }
 
-// Prüft den Empfänger bei einem wirklich neuen 1:1-Chat.
 func validateNewDirectReceiver(
 	ctx context.Context,
-	qtx *db.Queries,
+	qtx *gen.Queries,
 	params SendMessageParams,
 ) (receiverInfo, error) {
 	receiverID := *params.ReceiverID
@@ -285,12 +293,6 @@ func validateNewDirectReceiver(
 		return receiverInfo{DisplayName: admin.DisplayName}, nil
 	}
 
-	// DIRECT (Bewohner zu Bewohner):
-	// Hier deine bestehende Query für user_profile einhängen, z. B.:
-	// profile, err := qtx.GetActiveUserProfile(ctx, receiverID)
-	// if errors.Is(err, sql.ErrNoRows) { return receiverInfo{}, ErrRecipientNotFound }
-	// if err != nil { return receiverInfo{}, fmt.Errorf("get active user profile: %w", err) }
-	// return receiverInfo{DisplayName: profile.DisplayName}, nil
 	return receiverInfo{}, errors.New("GetActiveUserProfile query not wired yet")
 }
 
@@ -304,11 +306,11 @@ func firstRoleFromJSON(raw json.RawMessage) (string, bool) {
 
 func insertMessageIdempotent(
 	ctx context.Context,
-	qtx *db.Queries,
+	qtx *gen.Queries,
 	chatID uint64,
 	params SendMessageParams,
 ) (insertedMessage, error) {
-	res, err := qtx.InsertMessageIgnore(ctx, db.InsertMessageIgnoreParams{
+	res, err := qtx.InsertMessageIgnore(ctx, gen.InsertMessageIgnoreParams{
 		ChatID:          chatID,
 		SenderID:        params.SenderID,
 		ClientMessageID: params.ClientMessageID,
@@ -323,8 +325,7 @@ func insertMessageIdempotent(
 		return insertedMessage{}, fmt.Errorf("read rows affected: %w", err)
 	}
 
-	// Retry: Nachricht mit dieser client_message_id existiert bereits
-	if rowsAffected == 0 {
+if rowsAffected == 0 {
 		existing, err := qtx.GetMessageByClientID(ctx, params.ClientMessageID)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -334,8 +335,10 @@ func insertMessageIdempotent(
 		}
 
 		return insertedMessage{
-			Message: existing,
-			IsNew:   false,
+			ID:              existing.ID,
+			ClientMessageID: existing.ClientMessageID,
+			CreatedAt:       existing.CreatedAt,
+			IsNew:           false,
 		}, nil
 	}
 
@@ -344,25 +347,16 @@ func insertMessageIdempotent(
 		return insertedMessage{}, fmt.Errorf("get last insert id for message: %w", err)
 	}
 
-	msgID := uint64(lastID)
-	now := time.Now().UTC()
-
 	return insertedMessage{
-		Message: db.Message{
-			ID:              msgID,
-			ChatID:          chatID,
-			SenderID:        params.SenderID,
-			Content:         params.Content,
-			ClientMessageID: params.ClientMessageID,
-			CreatedAt:       now,
-			UpdatedAt:       now,
-		},
-		IsNew: true,
+		ID:              uint64(lastID),
+		ClientMessageID: params.ClientMessageID,
+		CreatedAt:       time.Now().UTC(),
+		IsNew:           true,
 	}, nil
 }
 
 func validateSendMessageParams(params SendMessageParams) error {
-	if params.SenderID == 0 || strings.TrimSpace(params.SenderName) == "" {
+	if params.SenderID == 0 {
 		return ErrUnauthorized
 	}
 
@@ -375,17 +369,14 @@ func validateSendMessageParams(params SendMessageParams) error {
 		return ErrInvalidClientID
 	}
 
-	// Bei bestehendem Chat (ChatID != nil) übernimmt die DB-Prüfung chat_type & Teilnehmer
 	if params.ChatID != nil {
 		return nil
 	}
 
-	// Bei neuem Chat (ChatID == nil) nur DIRECT und DIRECT_ADMIN erlauben
 	switch params.ChatType {
 	case "FLOOR", "ADMIN_GROUP":
 		return ErrGroupLazyCreate
 	case "DIRECT", "DIRECT_ADMIN":
-		// erlaubt
 	default:
 		return ErrInvalidChatType
 	}
@@ -396,4 +387,3 @@ func validateSendMessageParams(params SendMessageParams) error {
 
 	return nil
 }
-

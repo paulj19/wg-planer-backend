@@ -8,7 +8,28 @@ package gen
 import (
 	"context"
 	"database/sql"
+	"time"
 )
+
+const countTotalUnreadMessages = `-- name: CountTotalUnreadMessages :one
+SELECT COUNT(*) AS unread_messages_count
+FROM messages m
+INNER JOIN chats c
+    ON c.chat_id = m.chat_id
+    AND c.user_id = ?
+WHERE c.is_deleted = FALSE
+  AND c.is_active = TRUE
+  AND m.sender_id != c.user_id
+  AND m.is_deleted_all = FALSE
+  AND m.id > COALESCE(c.last_read_message_id, 0)
+`
+
+func (q *Queries) CountTotalUnreadMessages(ctx context.Context, userID uint64) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countTotalUnreadMessages, userID)
+	var unread_messages_count int64
+	err := row.Scan(&unread_messages_count)
+	return unread_messages_count, err
+}
 
 const createChatSequence = `-- name: CreateChatSequence :execresult
 INSERT INTO chat_sequences () VALUES ()
@@ -16,6 +37,103 @@ INSERT INTO chat_sequences () VALUES ()
 
 func (q *Queries) CreateChatSequence(ctx context.Context) (sql.Result, error) {
 	return q.db.ExecContext(ctx, createChatSequence)
+}
+
+const deactivateUserChats = `-- name: DeactivateUserChats :exec
+UPDATE chats
+SET is_active = FALSE
+WHERE user_id = ?
+`
+
+func (q *Queries) DeactivateUserChats(ctx context.Context, userID uint64) error {
+	_, err := q.db.ExecContext(ctx, deactivateUserChats, userID)
+	return err
+}
+
+const findDirectChatByPairKey = `-- name: FindDirectChatByPairKey :one
+SELECT chat_id
+FROM chats
+WHERE direct_pair_key = ?
+  AND user_id = ?
+LIMIT 1
+`
+
+type FindDirectChatByPairKeyParams struct {
+	DirectPairKey sql.NullString `json:"direct_pair_key"`
+	UserID        uint64         `json:"user_id"`
+}
+
+func (q *Queries) FindDirectChatByPairKey(ctx context.Context, arg FindDirectChatByPairKeyParams) (uint64, error) {
+	row := q.db.QueryRowContext(ctx, findDirectChatByPairKey, arg.DirectPairKey, arg.UserID)
+	var chat_id uint64
+	err := row.Scan(&chat_id)
+	return chat_id, err
+}
+
+const findGroupChatByTypeAndGroupID = `-- name: FindGroupChatByTypeAndGroupID :one
+SELECT chat_id, display_name
+FROM chats
+WHERE chat_type = ?
+  AND group_id = ?
+LIMIT 1
+`
+
+type FindGroupChatByTypeAndGroupIDParams struct {
+	ChatType ChatsChatType  `json:"chat_type"`
+	GroupID  sql.NullString `json:"group_id"`
+}
+
+type FindGroupChatByTypeAndGroupIDRow struct {
+	ChatID      uint64 `json:"chat_id"`
+	DisplayName string `json:"display_name"`
+}
+
+func (q *Queries) FindGroupChatByTypeAndGroupID(ctx context.Context, arg FindGroupChatByTypeAndGroupIDParams) (FindGroupChatByTypeAndGroupIDRow, error) {
+	row := q.db.QueryRowContext(ctx, findGroupChatByTypeAndGroupID, arg.ChatType, arg.GroupID)
+	var i FindGroupChatByTypeAndGroupIDRow
+	err := row.Scan(&i.ChatID, &i.DisplayName)
+	return i, err
+}
+
+const getChatParticipant = `-- name: GetChatParticipant :one
+SELECT chat_id, user_id, chat_type, group_id, display_name, role_label, is_active, last_read_message_id, is_deleted
+FROM chats
+WHERE chat_id = ?
+  AND user_id = ?
+`
+
+type GetChatParticipantParams struct {
+	ChatID uint64 `json:"chat_id"`
+	UserID uint64 `json:"user_id"`
+}
+
+type GetChatParticipantRow struct {
+	ChatID            uint64         `json:"chat_id"`
+	UserID            uint64         `json:"user_id"`
+	ChatType          ChatsChatType  `json:"chat_type"`
+	GroupID           sql.NullString `json:"group_id"`
+	DisplayName       string         `json:"display_name"`
+	RoleLabel         sql.NullString `json:"role_label"`
+	IsActive          bool           `json:"is_active"`
+	LastReadMessageID sql.NullInt64  `json:"last_read_message_id"`
+	IsDeleted         bool           `json:"is_deleted"`
+}
+
+func (q *Queries) GetChatParticipant(ctx context.Context, arg GetChatParticipantParams) (GetChatParticipantRow, error) {
+	row := q.db.QueryRowContext(ctx, getChatParticipant, arg.ChatID, arg.UserID)
+	var i GetChatParticipantRow
+	err := row.Scan(
+		&i.ChatID,
+		&i.UserID,
+		&i.ChatType,
+		&i.GroupID,
+		&i.DisplayName,
+		&i.RoleLabel,
+		&i.IsActive,
+		&i.LastReadMessageID,
+		&i.IsDeleted,
+	)
+	return i, err
 }
 
 const insertChatParticipant = `-- name: InsertChatParticipant :exec
@@ -63,6 +181,203 @@ func (q *Queries) InsertChatParticipant(ctx context.Context, arg InsertChatParti
 		arg.IsActive,
 	)
 	return err
+}
+
+const isDirectPartnerActive = `-- name: IsDirectPartnerActive :one
+SELECT is_active
+FROM chats
+WHERE chat_id = ?
+  AND user_id != ?
+LIMIT 1
+`
+
+type IsDirectPartnerActiveParams struct {
+	ChatID uint64 `json:"chat_id"`
+	UserID uint64 `json:"user_id"`
+}
+
+func (q *Queries) IsDirectPartnerActive(ctx context.Context, arg IsDirectPartnerActiveParams) (bool, error) {
+	row := q.db.QueryRowContext(ctx, isDirectPartnerActive, arg.ChatID, arg.UserID)
+	var is_active bool
+	err := row.Scan(&is_active)
+	return is_active, err
+}
+
+const listActiveRecipientsWithTokens = `-- name: ListActiveRecipientsWithTokens :many
+SELECT 
+    c.user_id,
+    pt.expo_push_token
+FROM chats c
+LEFT JOIN user_push_tokens pt ON pt.user_id = c.user_id
+WHERE c.chat_id = ?
+  AND c.user_id != ?
+  AND c.is_active = TRUE
+`
+
+type ListActiveRecipientsWithTokensParams struct {
+	ChatID   uint64 `json:"chat_id"`
+	SenderID uint64 `json:"sender_id"`
+}
+
+type ListActiveRecipientsWithTokensRow struct {
+	UserID        uint64         `json:"user_id"`
+	ExpoPushToken sql.NullString `json:"expo_push_token"`
+}
+
+func (q *Queries) ListActiveRecipientsWithTokens(ctx context.Context, arg ListActiveRecipientsWithTokensParams) ([]ListActiveRecipientsWithTokensRow, error) {
+	rows, err := q.db.QueryContext(ctx, listActiveRecipientsWithTokens, arg.ChatID, arg.SenderID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListActiveRecipientsWithTokensRow
+	for rows.Next() {
+		var i ListActiveRecipientsWithTokensRow
+		if err := rows.Scan(&i.UserID, &i.ExpoPushToken); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listUserChats = `-- name: ListUserChats :many
+SELECT 
+    c.chat_id,
+    c.user_id,
+    c.chat_type,
+    c.group_id,
+    c.display_name,
+    c.role_label,
+    c.updated_at,
+    CAST(
+        CASE 
+            WHEN c.chat_type IN ('FLOOR', 'ADMIN_GROUP') THEN 1
+            ELSE COALESCE((
+                SELECT p.is_active 
+                FROM chats p 
+                WHERE p.chat_id = c.chat_id AND p.user_id != c.user_id 
+                LIMIT 1
+            ), 0)
+        END AS UNSIGNED
+    ) AS is_partner_active,
+    (
+        SELECT COUNT(*) 
+        FROM messages m 
+        WHERE m.chat_id = c.chat_id 
+          AND m.sender_id != c.user_id 
+          AND m.is_deleted_all = FALSE
+          AND m.id > COALESCE(c.last_read_message_id, 0)
+    ) AS unread_count,
+    lm.id AS last_msg_id,
+    lm.sender_id AS last_msg_sender_id,
+    CASE WHEN lm.is_deleted_all = TRUE THEN '' ELSE COALESCE(lm.content, '') END AS last_msg_content,
+    COALESCE(lm.is_deleted_all, FALSE) AS last_msg_deleted_all,
+    lm.created_at AS last_msg_created_at
+FROM chats c
+LEFT JOIN messages lm ON lm.id = (
+    SELECT m2.id 
+    FROM messages m2 
+    LEFT JOIN deleted_messages dm 
+        ON dm.message_id = m2.id AND dm.user_id = c.user_id
+    WHERE m2.chat_id = c.chat_id 
+      AND dm.message_id IS NULL
+    ORDER BY m2.id DESC 
+    LIMIT 1
+)
+WHERE c.user_id = ?
+  AND c.is_deleted = FALSE
+  AND (? IS NULL OR c.updated_at < ?)
+ORDER BY c.updated_at DESC
+LIMIT ?
+`
+
+type ListUserChatsParams struct {
+	UserID          uint64       `json:"user_id"`
+	BeforeUpdatedAt sql.NullTime `json:"before_updated_at"`
+	Limit           int32        `json:"limit"`
+}
+
+type ListUserChatsRow struct {
+	ChatID            uint64         `json:"chat_id"`
+	UserID            uint64         `json:"user_id"`
+	ChatType          ChatsChatType  `json:"chat_type"`
+	GroupID           sql.NullString `json:"group_id"`
+	DisplayName       string         `json:"display_name"`
+	RoleLabel         sql.NullString `json:"role_label"`
+	UpdatedAt         time.Time      `json:"updated_at"`
+	IsPartnerActive   int64          `json:"is_partner_active"`
+	UnreadCount       int64          `json:"unread_count"`
+	LastMsgID         sql.NullInt64  `json:"last_msg_id"`
+	LastMsgSenderID   sql.NullInt64  `json:"last_msg_sender_id"`
+	LastMsgContent    interface{}    `json:"last_msg_content"`
+	LastMsgDeletedAll bool           `json:"last_msg_deleted_all"`
+	LastMsgCreatedAt  sql.NullTime   `json:"last_msg_created_at"`
+}
+
+func (q *Queries) ListUserChats(ctx context.Context, arg ListUserChatsParams) ([]ListUserChatsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listUserChats,
+		arg.UserID,
+		arg.BeforeUpdatedAt,
+		arg.BeforeUpdatedAt,
+		arg.Limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListUserChatsRow
+	for rows.Next() {
+		var i ListUserChatsRow
+		if err := rows.Scan(
+			&i.ChatID,
+			&i.UserID,
+			&i.ChatType,
+			&i.GroupID,
+			&i.DisplayName,
+			&i.RoleLabel,
+			&i.UpdatedAt,
+			&i.IsPartnerActive,
+			&i.UnreadCount,
+			&i.LastMsgID,
+			&i.LastMsgSenderID,
+			&i.LastMsgContent,
+			&i.LastMsgDeletedAll,
+			&i.LastMsgCreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const softDeleteChatForUser = `-- name: SoftDeleteChatForUser :execresult
+UPDATE chats
+SET is_deleted = TRUE
+WHERE chat_id = ?
+  AND user_id = ?
+`
+
+type SoftDeleteChatForUserParams struct {
+	ChatID uint64 `json:"chat_id"`
+	UserID uint64 `json:"user_id"`
+}
+
+func (q *Queries) SoftDeleteChatForUser(ctx context.Context, arg SoftDeleteChatForUserParams) (sql.Result, error) {
+	return q.db.ExecContext(ctx, softDeleteChatForUser, arg.ChatID, arg.UserID)
 }
 
 const touchChatAndUnhide = `-- name: TouchChatAndUnhide :exec
