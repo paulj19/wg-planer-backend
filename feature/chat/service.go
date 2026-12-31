@@ -325,7 +325,7 @@ func insertMessageIdempotent(
 		return insertedMessage{}, fmt.Errorf("read rows affected: %w", err)
 	}
 
-if rowsAffected == 0 {
+	if rowsAffected == 0 {
 		existing, err := qtx.GetMessageByClientID(ctx, params.ClientMessageID)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
